@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>出退勤の写真</title>
+<style>
+  :root {
+    --bg: #f2f2f7; --card: #ffffff; --text: #1c1c1e; --sub: #6e6e73; --faint: #aeaeb2;
+    --line: #e5e5ea; --accent: #0a7cff; --red: #ff3b30; --shadow: 0 1px 2px rgba(0,0,0,.05);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #000; --card: #1c1c1e; --text: #f2f2f7; --sub: #98989f; --faint: #636366;
+      --line: #38383a; --accent: #0a84ff; --red: #ff453a; --shadow: none; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+  .wrap { max-width: 960px; margin: 0 auto; padding: 16px; }
+  header { margin: 8px 0 18px; }
+  header .to { color: var(--sub); font-size: 14px; }
+  header h1 { font-size: 22px; margin: 2px 0 4px; }
+  header .meta { color: var(--sub); font-size: 14px; }
+  .num { font-variant-numeric: tabular-nums; }
+  .shifts { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
+  .shift { background: var(--card); border-radius: 14px; padding: 12px; box-shadow: var(--shadow); }
+  .shift h2 { font-size: 16px; margin: 0; display: flex; justify-content: space-between; gap: 8px; }
+  .shift h2 small { font-size: 13px; color: var(--sub); font-weight: 400; }
+  .shift .memo { color: var(--sub); font-size: 13px; margin-top: 2px; }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+  .photo { border: 0; padding: 0; background: none; color: inherit; font: inherit; text-align: center; cursor: pointer; }
+  .photo .frame { aspect-ratio: 3 / 4; border-radius: 10px; background: var(--bg); overflow: hidden;
+    display: flex; align-items: center; justify-content: center; color: var(--faint); font-size: 12px; }
+  .photo img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .photo .label { display: block; font-size: 12px; color: var(--sub); margin-top: 4px; }
+  .photo[disabled] { cursor: default; }
+  .status { text-align: center; color: var(--sub); padding: 60px 16px; }
+  .status.error { color: var(--red); }
+  dialog { border: 0; padding: 0; background: #000; color: #fff; width: 100vw; height: 100vh; max-width: none; max-height: none; }
+  dialog::backdrop { background: #000; }
+  .bar { position: absolute; top: 0; left: 0; right: 0; display: flex; justify-content: space-between; align-items: center;
+    gap: 8px; padding: 10px 12px; background: linear-gradient(rgba(0,0,0,.6), transparent); }
+  .bar span { font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bar .actions { display: flex; gap: 8px; flex-shrink: 0; }
+  .btn { border: 0; background: rgba(255,255,255,.18); color: #fff; border-radius: 10px; padding: 6px 12px; font: inherit; cursor: pointer; text-decoration: none; }
+  dialog img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  footer { color: var(--faint); font-size: 12px; text-align: center; margin: 24px 0 8px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header><div class="to" id="to"></div><h1 id="title">出退勤の写真</h1><div class="meta" id="meta"></div></header>
+  <div id="app"><div class="status">読み込み中…</div></div>
+  <footer>このページは閲覧専用です。写真は暗号化されており、URLを知っている人だけが見られます。</footer>
+</div>
+<dialog id="viewer"></dialog>
+<script>
+"use strict";
+// Read-only API token for the public database (CloudKit Console › Tokens & Keys › API Tokens), Production,
+// limited to https://kazuyatetsuo-sys.github.io. It only grants reading the public database, where
+// everything is encrypted, so it is fine for it to be public.
+const CK_API_TOKEN = "c557cc15a918b70a9b7bb18f037329cbf5eacf6aa229fc9c19d0ebfbd34b235b";
+const CK_URL = "https://api.apple-cloudkit.com/database/1/iCloud.com.kazoo.ShiftInvoice/production/public/records/lookup";
+
+const state = { shareID: null, key: null };
+const photoCache = new Map();
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+// ---------- CloudKit + crypto (same layout as the app's PhotoAlbumPublisher) ----------
+function b64ToBytes(b64) {
+  const s = atob(b64.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((b64.length + 3) % 4));
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+  return out;
+}
+async function lookup(names) {
+  const records = [];
+  for (let i = 0; i < names.length; i += 100) {
+    const res = await fetch(`${CK_URL}?ckAPIToken=${encodeURIComponent(CK_API_TOKEN)}`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ records: names.slice(i, i + 100).map((recordName) => ({ recordName })) }),
+    });
+    if (!res.ok) throw new Error(`サーバーに接続できませんでした (${res.status})`);
+    records.push(...(await res.json()).records);
+  }
+  return records;
+}
+async function fetchBlob(blob, chunks) {
+  const names = Array.from({ length: chunks }, (_, i) => `${state.shareID}-${blob}-${i}`);
+  const parts = (await lookup(names)).map((r) => {
+    if (r.serverErrorCode || !r.fields?.data) throw new Error("データが見つかりません。写真が更新された可能性があります。再読み込みしてください。");
+    return b64ToBytes(r.fields.data.value);
+  });
+  const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0; for (const p of parts) { all.set(p, o); o += p.length; }
+  return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: all.slice(0, 12) }, state.key, all.slice(12)));
+}
+async function loadIndex() {
+  const [head] = await lookup([state.shareID]);
+  if (!head || head.serverErrorCode) throw new Error("このページは見つかりませんでした。URLを最後までコピーしたか確認してください。");
+  return JSON.parse(new TextDecoder().decode(await fetchBlob(head.fields.pointer.value, head.fields.count.value)));
+}
+async function photoURL(photo) {
+  if (!photoCache.has(photo.blob)) {
+    photoCache.set(photo.blob, fetchBlob(photo.blob, photo.chunks)
+      .then((bytes) => URL.createObjectURL(new Blob([bytes], { type: photo.mimeType }))));
+  }
+  return photoCache.get(photo.blob);
+}
+
+// ---------- Rendering ----------
+function render(index) {
+  document.title = `${index.period} 出退勤の写真`;
+  document.getElementById("to").textContent = index.clientName ? `${index.clientName} 御中` : "";
+  document.getElementById("title").textContent = `${index.period}の出退勤の写真`;
+  document.getElementById("meta").textContent =
+    `稼働${index.workDays}日・合計${index.totalDuration}` + (index.businessName ? `・${index.businessName}` : "");
+  if (!index.shifts.length) {
+    document.getElementById("app").innerHTML = '<div class="status">この月の勤務はまだありません。</div>';
+    return;
+  }
+  const slots = (shift) => ["出勤", "退勤"].map((kind) => {
+    const photo = shift.photos.find((p) => p.label.startsWith(kind));
+    const time = photo ? photo.label : kind;
+    return photo
+      ? `<button class="photo" data-blob="${esc(photo.blob)}"><span class="frame">読み込み中…</span><span class="label num">${esc(time)}</span></button>`
+      : `<button class="photo" disabled><span class="frame">写真なし</span><span class="label">${esc(kind)}</span></button>`;
+  }).join("");
+  document.getElementById("app").innerHTML = `<div class="shifts">${index.shifts.map((shift) => `
+    <section class="shift">
+      <h2><span class="num">${esc(shift.day)} ${esc(shift.span)}</span><small class="num">${esc(shift.duration)}</small></h2>
+      ${shift.memo ? `<div class="memo">${esc(shift.memo)}</div>` : ""}
+      <div class="pair">${slots(shift)}</div>
+    </section>`).join("")}</div>`;
+
+  const photos = new Map(index.shifts.flatMap((s) => s.photos.map((p) => [p.blob, { ...p, title: `${s.day} ${p.label}` }])));
+  const buttons = [...document.querySelectorAll("[data-blob]")];
+  // Load a few at a time, top to bottom.
+  let next = 0;
+  const worker = async () => {
+    while (next < buttons.length) {
+      const button = buttons[next++];
+      const photo = photos.get(button.dataset.blob);
+      try {
+        const url = await photoURL(photo);
+        button.querySelector(".frame").innerHTML = `<img src="${url}" alt="${esc(photo.title)}">`;
+        button.onclick = () => openViewer(url, photo.title);
+      } catch (e) {
+        button.querySelector(".frame").textContent = "読み込めませんでした";
+      }
+    }
+  };
+  for (let i = 0; i < 3; i++) worker();
+}
+
+const viewer = document.getElementById("viewer");
+function openViewer(url, title) {
+  viewer.innerHTML = `<img src="${url}" alt="${esc(title)}"><div class="bar"><span>${esc(title)}</span><div class="actions">
+    <a class="btn" href="${url}" download="${esc(title)}.jpg">保存</a><button class="btn" id="close">閉じる</button></div></div>`;
+  viewer.querySelector("#close").onclick = () => viewer.close();
+  viewer.showModal();
+}
+viewer.addEventListener("click", (e) => { if (e.target.tagName === "IMG") viewer.close(); });
+
+// ---------- Start ----------
+function fail(message) {
+  document.getElementById("app").innerHTML = `<div class="status error">${esc(message)}</div>`;
+}
+async function start() {
+  const hash = location.hash.slice(1);
+  if (hash === "demo") return render(demoIndex());
+  const [shareID, keyText] = hash.split(".");
+  if (!shareID || !keyText) return fail("URLが正しくありません。請求書に記載のリンクをもう一度開いてください。");
+  if (CK_API_TOKEN.startsWith("__")) return fail("閲覧ページの設定(APIトークン)がまだ完了していません。");
+  try {
+    state.shareID = shareID;
+    state.key = await crypto.subtle.importKey("raw", b64ToBytes(keyText), "AES-GCM", false, ["decrypt"]);
+  } catch {
+    return fail("URLの鍵が正しくありません。URLを最後までコピーしたか確認してください。");
+  }
+  try {
+    render(await loadIndex());
+  } catch (e) {
+    fail(e.message || "読み込めませんでした。");
+  }
+}
+window.addEventListener("hashchange", () => location.reload());
+
+// Sample data for checking the layout: open the page with #demo.
+function demoIndex() {
+  const card = (text) => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="300" height="400"><rect width="300" height="400" fill="#e9e4d8"/><text x="150" y="200" font-size="28" text-anchor="middle" fill="#555">${text}</text></svg>`;
+    return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+  };
+  const shifts = Array.from({ length: 6 }, (_, i) => ({
+    day: `10/${i + 1}(${"木金土日月火"[i]})`, span: "9:0" + i + "〜17:4" + i, duration: "8時間40分", memo: i === 2 ? "棚卸し対応" : null,
+    photos: i === 4 ? [] : [{ label: `出勤 9:0${i}`, blob: `s${i}`, chunks: 1, mimeType: "image/svg+xml" },
+                            { label: `退勤 17:4${i}`, blob: `e${i}`, chunks: 1, mimeType: "image/svg+xml" }],
+  }));
+  for (const s of shifts) for (const p of s.photos) photoCache.set(p.blob, Promise.resolve(card(p.label)));
+  return { version: 1, businessName: "サンプル屋", clientName: "株式会社サンプル", period: "2026年10月", workDays: 6, totalDuration: "52時間", shifts };
+}
+start();
+</script>
+</body>
+</html>
